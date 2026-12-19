@@ -1,156 +1,142 @@
 """
-Registration of a user 0 tokens
-Each user gets 10 tokens
-Store a sentence on our database for 1 token
-Retrieve his stored sentence on out database for 1 token
+Database as a service REST API.
+
+- A user registers with a username and password and starts with 6 tokens.
+- Storing a sentence costs 1 token.
+- Retrieving the stored sentence costs 1 token.
 """
+import os
+
+import bcrypt
 from flask import Flask, jsonify, request
 from flask_restful import Api, Resource
 from pymongo import MongoClient
-import bcrypt
 
 app = Flask(__name__)
 api = Api(app)
 
-client = MongoClient("mongodb://db:27017")
+client = MongoClient(os.environ.get("MONGO_URI", "mongodb://db:27017"))
 db = client.SentencesDatabase
 users = db["Users"]
 
+STARTING_TOKENS = 6
+
+
+def missing_fields(posted_data, fields):
+    """Return the required fields that are missing or empty in the request body."""
+    return [field for field in fields if not posted_data.get(field)]
+
+
+def missing_response(fields):
+    return jsonify({
+        "status": 305,
+        "msg": "Missing required fields: " + ", ".join(fields),
+    })
+
+
+def user_exists(username):
+    return users.count_documents({"Username": username}, limit=1) > 0
+
+
+def verify_pw(username, password):
+    """Check the password against the stored Bcrypt hash. Unknown users fail the check."""
+    user = users.find_one({"Username": username})
+    if user is None:
+        return False
+    hashed_pw = user["Password"]
+    return bcrypt.checkpw(password.encode("utf8"), hashed_pw)
+
+
+def count_tokens(username):
+    return users.find_one({"Username": username})["Tokens"]
+
+
+def check_user(posted_data):
+    """Verify credentials and token balance. Returns an error response, or None if the user can continue."""
+    username = posted_data["username"]
+    password = posted_data["password"]
+
+    if not verify_pw(username, password):
+        return jsonify({"status": 302, "msg": "Invalid username or password"})
+
+    if count_tokens(username) <= 0:
+        return jsonify({"status": 301, "msg": "You're out of tokens"})
+
+    return None
+
+
 class Register(Resource):
     def post(self):
-        #Step 1 is to get posted data by the user
-        postedData = request.get_json()
+        posted_data = request.get_json(silent=True) or {}
 
-        #Get the data
-        username = postedData["username"]
-        password = postedData["password"] #"123xyz"
+        missing = missing_fields(posted_data, ["username", "password"])
+        if missing:
+            return missing_response(missing)
 
+        username = posted_data["username"]
+        password = posted_data["password"]
 
-        hashed_pw = bcrypt.hashpw(password.encode('utf8'), bcrypt.gensalt())
+        if user_exists(username):
+            return jsonify({"status": 303, "msg": "Username already exists"})
 
-        #Store username and pw into the database
-        users.insert({
+        hashed_pw = bcrypt.hashpw(password.encode("utf8"), bcrypt.gensalt())
+
+        users.insert_one({
             "Username": username,
             "Password": hashed_pw,
             "Sentence": "",
-            "Tokens":6
+            "Tokens": STARTING_TOKENS,
         })
 
-        retJson = {
-            "status": 200,
-            "msg": "You successfully signed up for the API"
-        }
-        return jsonify(retJson)
+        return jsonify({"status": 200, "msg": "You successfully signed up for the API"})
 
-def verifyPw(username, password):
-    hashed_pw = users.find({
-        "Username":username
-    })[0]["Password"]
-
-    if bcrypt.hashpw(password.encode('utf8'), hashed_pw) == hashed_pw:
-        return True
-    else:
-        return False
-
-def countTokens(username):
-    tokens = users.find({
-        "Username":username
-    })[0]["Tokens"]
-    return tokens
 
 class Store(Resource):
     def post(self):
-        #Step 1 get the posted data
-        postedData = request.get_json()
+        posted_data = request.get_json(silent=True) or {}
 
-        #Step 2 is to read the data
-        username = postedData["username"]
-        password = postedData["password"]
-        sentence = postedData["sentence"]
+        missing = missing_fields(posted_data, ["username", "password", "sentence"])
+        if missing:
+            return missing_response(missing)
 
-        #Step 3 verify the username pw match
-        correct_pw = verifyPw(username, password)
+        error = check_user(posted_data)
+        if error:
+            return error
 
-        if not correct_pw:
-            retJson = {
-                "status":302
-            }
-            return jsonify(retJson)
-        #Step 4 Verify user has enough tokens
-        num_tokens = countTokens(username)
-        if num_tokens <= 0:
-            retJson = {
-                "status": 301
-            }
-            return jsonify(retJson)
+        # Store the sentence and take one token away
+        users.update_one(
+            {"Username": posted_data["username"]},
+            {"$set": {"Sentence": posted_data["sentence"]}, "$inc": {"Tokens": -1}},
+        )
 
-        #Step 5 store the sentence, take one token away  and return 200OK
-        users.update({
-            "Username":username
-        }, {
-            "$set":{
-                "Sentence":sentence,
-                "Tokens":num_tokens-1
-                }
-        })
+        return jsonify({"status": 200, "msg": "Sentence saved successfully"})
 
-        retJson = {
-            "status":200,
-            "msg":"Sentence saved successfully"
-        }
-        return jsonify(retJson)
 
 class Get(Resource):
     def post(self):
-        postedData = request.get_json()
+        posted_data = request.get_json(silent=True) or {}
 
-        username = postedData["username"]
-        password = postedData["password"]
+        missing = missing_fields(posted_data, ["username", "password"])
+        if missing:
+            return missing_response(missing)
 
-        #Step 3 verify the username pw match
-        correct_pw = verifyPw(username, password)
-        if not correct_pw:
-            retJson = {
-                "status":302
-            }
-            return jsonify(retJson)
+        error = check_user(posted_data)
+        if error:
+            return error
 
-        num_tokens = countTokens(username)
-        if num_tokens <= 0:
-            retJson = {
-                "status": 301
-            }
-            return jsonify(retJson)
+        # Reading the sentence costs one token
+        user = users.find_one_and_update(
+            {"Username": posted_data["username"]},
+            {"$inc": {"Tokens": -1}},
+        )
 
-        #MAKE THE USER PAY!
-        users.update({
-            "Username":username
-        }, {
-            "$set":{
-                "Tokens":num_tokens-1
-                }
-        })
+        return jsonify({"status": 200, "sentence": str(user["Sentence"])})
 
 
-
-        sentence = users.find({
-            "Username": username
-        })[0]["Sentence"]
-        retJson = {
-            "status":200,
-            "sentence": str(sentence)
-        }
-
-        return jsonify(retJson)
+api.add_resource(Register, "/register")
+api.add_resource(Store, "/store")
+api.add_resource(Get, "/get")
 
 
-
-
-api.add_resource(Register, '/register')
-api.add_resource(Store, '/store')
-api.add_resource(Get, '/get')
-
-
-if __name__=="__main__":
-    app.run(host='0.0.0.0', debug=True, use_reloader=False)
-
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", debug=os.environ.get("FLASK_DEBUG") == "1", use_reloader=False)
